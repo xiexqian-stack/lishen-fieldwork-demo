@@ -3,13 +3,21 @@ import { hasStorePhotos } from './store-photos.js';
 
 const plainText = value => typeof value === 'string' ? value.trim() : '';
 const isRealCatalogStore = store => store.catalogRecord === true &&
-  store.source === 'tencent' && typeof store.poiId === 'string' && store.poiId.length > 0;
+  ['tencent', 'amap', 'baidu'].includes(store.source) && typeof store.poiId === 'string' && store.poiId.length > 0;
+const providerLabels = { tencent: '腾讯地图', amap: '高德地图', baidu: '百度地图' };
+const knownDemoNote = value => value === '演示标注：仅用于展示颜色、级别与陈列登记功能，不能视为实际经营情况。' ||
+  /^演示走访：(展示未铺货门店的跟进流程|展示补货与陈列提升登记|展示已达标门店的陈列档案)。虚拟走访与分级，仅用于展示系统；未核实门店的力神铺货、陈列或经营情况。$/.test(value || '');
+const hasManualAnnotationEvidence = store => store.userAnnotation === true || Boolean(store.updatedAt) ||
+  store.annotationSource === 'user' || Boolean(plainText(store.contact)) || store.monthlySales != null ||
+  (Boolean(plainText(store.notes)) && !knownDemoNote(store.notes));
 
 /** Evidence added to a sample visit makes it user work, even with an old flag. */
 export function hasUserVisitEvidence(visit) {
   const hasPhotos = Array.isArray(visit.photos) ? visit.photos.length > 0 :
     visit.photos != null && visit.photos !== '';
-  return visit.isDemo === false || visit.userAnnotation === true ||
+  const editedScenarioNotes = typeof visit.id === 'string' && visit.id.startsWith('demo-visit-20261119-') &&
+    Boolean(plainText(visit.notes)) && !knownDemoNote(visit.notes);
+  return visit.isDemo === false || visit.userAnnotation === true || editedScenarioNotes ||
     Boolean(visit.updatedAt) || hasPhotos ||
     (visit.locationCapturedAt != null && visit.locationCapturedAt !== '') ||
     visit.rawLng != null || visit.rawLat != null ||
@@ -30,20 +38,23 @@ export function createDefaultBusinessFields() {
   };
 }
 
-/** Accepts a Tencent place-search result and validates its catalog coordinates. */
+/** Accepts a normalized third-party POI; its global ID and raw provider ID stay separate. */
 export function createPoiStore(poi, options = {}) {
-  const poiId = String(poi?.id ?? '').trim();
+  const globalId = String(poi?.id ?? '').trim();
+  const poiId = String(poi?.poiId ?? poi?.id ?? '').trim();
+  const source = plainText(poi?.source || poi?.provider) || 'tencent';
   const name = plainText(poi?.title || poi?.name);
   const lng = Number(poi?.location?.lng ?? poi?.lng);
   const lat = Number(poi?.location?.lat ?? poi?.lat);
-  if (!poiId || !/^[A-Za-z0-9_-]{1,100}$/.test(poiId) || !name ||
+  if (!globalId || !/^[A-Za-z0-9_-]{1,96}$/.test(globalId) || !poiId ||
+      !/^[A-Za-z0-9_-]{1,100}$/.test(poiId) || !providerLabels[source] || !name ||
       !Number.isFinite(lng) || !Number.isFinite(lat) ||
       lng < 73 || lng > 135 || lat < 3 || lat > 54) {
-    throw new Error('腾讯 POI 缺少有效 ID、门店名称或 GCJ-02 坐标');
+    throw new Error('地图 POI 缺少有效来源、ID、门店名称或 GCJ-02 坐标');
   }
   const catalogPhone = plainText(poi.tel || poi.phone);
   return {
-    id: `poi-${poiId}`,
+    id: `poi-${globalId}`,
     name,
     address: plainText(poi.address),
     town: plainText(options.town || poi.town || poi.ad_info?.town),
@@ -53,12 +64,13 @@ export function createPoiStore(poi, options = {}) {
     catalogPhone,
     catalogCategory: plainText(poi.category),
     ...createDefaultBusinessFields(),
-    source: 'tencent',
+    source,
     poiId,
+    ...(Array.isArray(poi.sources) ? { sources: structuredClone(poi.sources) } : {}),
     catalogRecord: true,
     isDemo: false,
     coordinateSystem: 'GCJ-02',
-    locationSource: '腾讯地图 POI（GCJ-02，待现场核实）',
+    locationSource: `${providerLabels[source]} POI（GCJ-02，待现场核实）`,
     accuracy: null,
     createdAt: options.importedAt || new Date().toISOString(),
     catalogImportedAt: options.importedAt || new Date().toISOString(),
@@ -109,7 +121,7 @@ export function getDemoAnnotationPreview(db) {
   const realVisitStoreIds = new Set(db.visits.filter(visit => !isDisposableDemoVisit(visit))
     .map(visit => visit.storeId));
   const marked = db.stores.filter(store => store.annotationIsDemo === true);
-  const protectedUserAnnotations = marked.filter(store => store.userAnnotation === true ||
+  const protectedUserAnnotations = marked.filter(store => hasManualAnnotationEvidence(store) ||
     realVisitStoreIds.has(store.id)).length;
   return {
     annotationsToClear: marked.length - protectedUserAnnotations,
@@ -147,7 +159,7 @@ export function clearDemoAnnotations(db) {
       store.lastVisitAt = latestVisits.get(store.id) || '';
     }
     if (store.annotationIsDemo !== true) return store;
-    if (store.userAnnotation === true || realVisitStoreIds.has(store.id)) {
+    if (hasManualAnnotationEvidence(store) || realVisitStoreIds.has(store.id)) {
       return { ...store, isDemo: false, annotationIsDemo: false,
         userAnnotation: true, annotationSource: 'user', annotationNotice: '' };
     }

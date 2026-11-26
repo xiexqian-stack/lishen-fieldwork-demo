@@ -8,7 +8,8 @@ const safeStatus = value => Object.hasOwn(COLORS, value) ? value : 'unvisited';
 const safeGrade = value => Object.hasOwn(SYMBOLS, value) ? value : 'ungraded';
 const gradeLabel = value => ['A', 'B', 'C'].includes(value) ? `${SYMBOLS[value]} ${value} 类门店` : '待分级';
 function sourceLabel(store) {
-  const origin = store.source === 'tencent' || store.catalogRecord === true ? '腾讯地点名录' : store.isDemo === true ? '演示门店' : '人工登记';
+  const provider = { tencent: '腾讯', amap: '高德', baidu: '百度' }[store.source];
+  const origin = store.catalogRecord === true ? `${provider || '地图'}地点名录` : store.isDemo === true ? '演示门店' : '人工登记';
   return `${origin}${store.annotationIsDemo === true ? ' · 演示标记，待现场核实' : ''}`;
 }
 

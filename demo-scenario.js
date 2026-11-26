@@ -6,7 +6,7 @@ export const DEMO_SCENARIO_VERSION = 'qionghai-2026-11-19-v1';
 export const DEMO_SCENARIO_BASELINE_DATE = '2026-11-19';
 const DEMO_NOTICE = '虚拟走访与分级，仅用于展示系统；未核实门店的力神铺货、陈列或经营情况。';
 const REPRESENTATIVES = ['rep-01', 'rep-02', 'rep-03'];
-const isCatalogStore = store => store?.catalogRecord === true && store.source === 'tencent' &&
+const isCatalogStore = store => store?.catalogRecord === true && ['tencent', 'amap', 'baidu'].includes(store.source) &&
   typeof store.poiId === 'string' && store.poiId.length > 0;
 
 function validateDataset(db) {
