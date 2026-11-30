@@ -1,4 +1,4 @@
-import { TOWNS, TOWN_OPTIONS, STORE_TYPES, CATALOG_META, REPS as DEMO_REPS, PRODUCTS, STATUS_META, GRADE_META, createSeedData, uid, formatDate, daysSince } from './data.js';
+import { TOWNS, TOWN_OPTIONS, STORE_TYPES, CATALOG_META, REPS, PRODUCTS, STATUS_META, GRADE_META, createSeedData, uid, formatDate, daysSince } from './data.js';
 import { StoreMap } from './map.js';
 import { navigationChoicesMarkup, rememberNavigationChoice } from './navigation.js';
 import { getDemoAnnotationPreview, clearDemoAnnotations, markUserAnnotation } from './business-annotations.js';
@@ -7,8 +7,7 @@ import { mobileNav, mobileStoreCards, mobileSelectedCard } from './mobile-ui.js'
 import { APP_CONFIG } from './config.js';
 import { getDistrictSummaries } from './districts.js';
 import { normalizeStorePhotos, validateStorePhotos, compressStorePhoto, PHOTO_GROUPS, STORE_PHOTO_LIMITS, assertDatasetStorageBudget } from './store-photos.js';
-import { sharedMode, sharedRequest, workspaceChanges, applyWorkspaceChanges, sharedPhotoPattern, imageDataPattern, hydrateSharedPhotos, clearSharedPhotos } from './shared-client.js';
-import { buildLegacyImport } from './shared-migration.js';
+import { sharedMode as hasSharedConfig, readSharedWorkspace, saveSharedChanges, workspaceChanges, applyWorkspaceChanges, sharedPhotoPattern, imageDataPattern, hydrateSharedPhotos } from './shared-client.js?view=public';
 
 const paths = {
   grid:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
@@ -39,7 +38,6 @@ const icon = name => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const $ = (selector, root=document) => root.querySelector(selector);
 const STORAGE_KEY = 'lishen-fieldwork-v1';
-let REPS = DEMO_REPS;
 let storageWarning = '';
 function readData() {
   try {
@@ -61,11 +59,12 @@ function readData() {
 function emptyWorkspace() {
   return {stores:[],visits:[],settings:{tencentKey:APP_CONFIG.tencentKey,mapKeyConfigured:true,defaultCity:'琼海市',catalogVersion:CATALOG_META.version}};
 }
+let sharedMode = hasSharedConfig;
 let db = sharedMode ? emptyWorkspace() : readData();
 const initialRoute=parseRoute();
 const state = { page:initialRoute.page, role:'admin', repId:REPS[0].id, town:initialRoute.town, status:'', grade:'', type:'', query:'', repFilter:'', visitDate:'', pageNumber:1, view:initialRoute.town?'list':matchMedia('(max-width:760px)').matches?'map':'list', selected:null };
 let mainMap = null, formMap = null, activeModal = null, returnFocus = null, modalToken = 0, toastTimer;
-let signedInUser = null, sessionEpoch = 0, refreshEpoch = 0, refreshing = false, saving = false, pendingWrite = null, workspaceVersion = null;
+let refreshEpoch = 0, refreshing = false, saving = false, pendingWrite = null, workspaceVersion = null;
 const pageMeta = {
   overview:{title:'市场总览',en:'MARKET OVERVIEW',desc:'每一家门店，都值得被看见。',icon:'grid'},
   outlets:{title:'门店管理',en:'OUTLET MANAGEMENT',desc:'从地图到档案，掌握每一个终端。',icon:'pin'},
@@ -86,8 +85,8 @@ function storeSkuIds(store) {
   const latest=db.visits.filter(v=>v.storeId===store.id).sort((a,b)=>new Date(b.visitedAt)-new Date(a.visitedAt))[0];
   return latest&&latest.skuIds.length===store.skuCount?latest.skuIds:[];
 }
-function baseStores() { return sharedMode ? db.stores : db.stores.filter(s=>state.role==='admin' || !s.repId || s.repId===state.repId); }
-function canEdit(store) { return !!store && (state.role==='admin'||!store.repId||store.repId===state.repId); }
+function baseStores() { return db.stores.filter(s=>state.role==='admin' || !s.repId || s.repId===state.repId); }
+function canEdit(store) { return !!store && (sharedMode||state.role==='admin'||!store.repId||store.repId===state.repId); }
 function visibleVisits() { const ids = new Set(baseStores().map(s=>s.id)); return db.visits.filter(v=>ids.has(v.storeId)); }
 function filteredStores() {
   const q=state.query.trim().toLowerCase();
@@ -118,108 +117,49 @@ function exportLocalWorkspace() {
     notify('已导出当前浏览器的旧版登记。');
   } catch (error) { notify(`无法导出旧版登记：${error.message}`,true); }
 }
-function showWorkspaceLogin(message = '') {
+function showWorkspaceError() {
   mainMap?.destroy();
   mainMap = null;
   closeModal(false);
   $('#app').innerHTML = `<main class="workspace-sign-in"><section class="panel workspace-sign-in-card">
     <div class="eyebrow">LiSUN · 力神咖啡</div><h1>终端门店管理</h1>
-    <p>使用分配给你的工作账号登录。</p>
-    <form id="workspace-login" class="workspace-login-form">
-      ${field('工作邮箱','username','','email','required autocomplete="username" autocapitalize="off"')}
-      ${field('密码','password','','password','required autocomplete="current-password"')}
-      <p class="workspace-login-message" role="status">${esc(message)}</p>
-      <button type="submit" class="btn primary">登录</button>
-    </form>
+    <p>暂时未能读取共享门店数据。请检查网络后重试。</p>
+    <button type="button" class="btn primary workspace-local-export" data-action="reload-workspace">重新加载</button>
     ${hasLocalWorkspace()?'<button type="button" class="btn secondary workspace-local-export" data-action="export-local">导出此浏览器的旧版登记</button>':''}
   </section></main>`;
 }
-async function loginWorkspace(form) {
-  const button = form.querySelector('[type=submit]');
-  if (button.disabled) return;
-  button.disabled = true;
-  const feedback = $('.workspace-login-message',form);
-  feedback.textContent = '正在登录…';
-  const credentials = new FormData(form);
-  try {
-    const {user} = await sharedRequest('session',{method:'POST',body:{
-      username:credentials.get('username').trim(),password:credentials.get('password')
-    }});
-    acceptSession(user);
-    await refreshWorkspace({interactive:true});
-  } catch (error) {
-    if (!form.isConnected) return;
-    feedback.textContent = error.message;
-    button.disabled = false;
-  }
-}
-async function logoutWorkspace() {
-  acceptSession(null);
-  showWorkspaceLogin('已退出工作台。');
-  const form = $('#workspace-login');
-  const button = form.querySelector('[type=submit]');
-  button.disabled = true;
-  try { await sharedRequest('session',{method:'DELETE'}); }
-  catch { $('.workspace-login-message',form).textContent = '已结束本页会话。'; }
-  finally { button.disabled = false; }
-}
-function acceptSession(user) {
-  signedInUser = user;
-  sessionEpoch++;
-  workspaceVersion = null;
-  pendingWrite = null;
-  clearSharedPhotos();
-  db = emptyWorkspace();
-  state.role = user?.role || 'rep';
-  state.repId = user?.repId || '';
-  state.selected = null;
-  state.pageNumber = 1;
+function installWorkspace(data) {
+  db = {...db,stores:data.stores,visits:data.visits};
+  workspaceVersion = data.version;
+  if (state.selected && !storeById(state.selected)) state.selected = null;
+  render();
 }
 async function refreshWorkspace({interactive = false} = {}) {
-  if (!signedInUser || refreshing || saving || pendingWrite || (!interactive &&
-    (document.hidden || $('#overlay-root').children.length || document.activeElement?.matches('#list-search,#global-search,#tencent-key')))) return;
-  const epoch = sessionEpoch;
-  const initialRefreshEpoch = refreshEpoch;
+  if (!sharedMode || refreshing || saving || pendingWrite || (!interactive &&
+    (document.hidden || $('#overlay-root').children.length || document.activeElement?.matches('#list-search,#global-search')))) return;
+  const requestEpoch = refreshEpoch;
   refreshing = true;
   try {
-    const data = await sharedRequest('workspace',{body:{known_version:workspaceVersion}});
-    if (epoch !== sessionEpoch || initialRefreshEpoch !== refreshEpoch || saving || $('#overlay-root').children.length) return;
-    if (!data.unchanged && workspaceVersion !== data.version) {
-      db = {...db,stores:data.stores,visits:data.visits};
-      REPS = data.reps || DEMO_REPS;
-      workspaceVersion = data.version;
-      if (state.selected && !storeById(state.selected)) state.selected = null;
-      render();
-    }
+    const data = await readSharedWorkspace(workspaceVersion);
+    if (requestEpoch !== refreshEpoch || saving || $('#overlay-root').children.length) return;
+    if (!data.unchanged && workspaceVersion !== data.version) installWorkspace(data);
   } catch (error) {
-    if (epoch !== sessionEpoch) return;
-    if ([401,403].includes(error.status) && !$('#overlay-root').children.length) {
-      acceptSession(null);
-      showWorkspaceLogin(error.status === 401 ? '登录已过期，请重新登录。' : '当前账号未开通工作台权限。');
-    } else if (interactive) {
-      notify(error.message,true);
+    if (workspaceVersion === null && error.status === 404 && error.code === 'PGRST202') {
+      sharedMode = false;
+      db = readData();
+      render();
+      notify('同步接口尚未启用。当前保存暂存在本机。');
+      return;
     }
+    if (workspaceVersion === null) showWorkspaceError();
     if (interactive) throw error;
   } finally {
     refreshing = false;
   }
 }
-async function loadWorkspaceSession() {
-  $('#app').innerHTML = '<main class="workspace-sign-in"><p role="status">正在连接业务工作台…</p></main>';
-  try {
-    const {user} = await sharedRequest('session');
-    if (user) {
-      acceptSession(user);
-      await refreshWorkspace({interactive:true});
-    } else showWorkspaceLogin();
-  } catch (error) {
-    acceptSession(null);
-    showWorkspaceLogin(error.message);
-  }
-}
-function workspaceAccount() {
-  openSmallModal('工作账号',signedInUser.name || (state.role === 'admin' ? '管理员' : rep(state.repId).name),
-    '<div class="actions" style="margin-top:18px"><button class="btn secondary" data-action="refresh-workspace">刷新共享数据</button><button class="btn secondary" data-action="workspace-logout">退出登录</button></div>');
+function loadWorkspace() {
+  $('#app').innerHTML = '<main class="workspace-sign-in"><p role="status">正在读取门店数据…</p></main>';
+  return refreshWorkspace({interactive:true}).catch(()=>{});
 }
 function canLeaveEdit() {
   if (!saving && !pendingWrite) return true;
@@ -227,7 +167,7 @@ function canLeaveEdit() {
   return false;
 }
 async function commit(mutate, submitButton) {
-  if (sharedMode && (!signedInUser || saving)) return false;
+  if (sharedMode && (workspaceVersion === null || saving)) return false;
   const next=structuredClone(db);
   mutate(next);
   if (sharedMode) {
@@ -248,7 +188,7 @@ async function commit(mutate, submitButton) {
       submitButton.textContent = '正在保存…';
     }
     try {
-      const result = await sharedRequest('changes',{method:'POST',body:changes});
+      const result = await saveSharedChanges(changes);
       db = applyWorkspaceChanges(db,result);
       pendingWrite = null;
       return true;
@@ -257,7 +197,7 @@ async function commit(mutate, submitButton) {
       if (error.status === 409) {
         notify('这家门店已在其他设备更新。请复制尚未保存的内容，再关闭表单并刷新后重试。',true);
       } else if (error.status === 401 || error.status === 403) {
-        notify('保存失败：登录已过期或权限已变化。请先保留表单内容，再重新登录。',true);
+        notify('保存失败：数据库暂未开放登记，请保留表单内容后重试。',true);
       } else {
         notify(pendingWrite ? '还未确认服务器已保存。请保持页面打开，恢复网络后再次点保存。' : error.message,true);
       }
@@ -280,7 +220,7 @@ function navigate(page,reset=true) {
   state.page=validPage(page);location.hash=state.page;render();window.scrollTo({top:0});
 }
 function render() {
-  if (sharedMode && !signedInUser) return;
+  if (sharedMode && workspaceVersion === null) return;
   formMap?.destroy();formMap=null;
   const meta=pageMeta[state.page];
   $('#app').innerHTML=`<div class="app-shell"><aside class="sidebar" aria-label="主导航">
@@ -288,7 +228,7 @@ function render() {
     <div class="nav-group-label">工作空间 / WORKSPACE</div><nav class="nav">${['overview','outlets','visits','analytics'].map(p=>navItem(p)).join('')}</nav>
     <div class="nav-divider"></div><div class="nav-group-label">管理 / MANAGEMENT</div><nav class="nav">${navItem('team')}${navItem('settings')}</nav>
     <div class="sidebar-footer"><div class="pilot-card"><div class="pilot-title"><i class="live-dot"></i>琼海市 · 试点市场</div><p>连接每一个终端<br>让好咖啡，走进日常</p><button data-page="settings">地图接入指引 ${icon('arrow')}</button></div><div class="version"><span>FIELDWORK v0.1</span><span>${sharedMode?'业务工作台':'演示版'}</span></div></div>
-    </aside><main class="main"><header class="topbar"><button class="mobile-toggle" data-action="mobile-menu" aria-label="展开导航">${icon('menu')}</button><div class="breadcrumb"><span>终端门店管理</span>${icon('chevron')}<b>${meta.title}</b></div><div class="top-search">${icon('search')}<input id="global-search" aria-label="搜索门店" placeholder="搜索门店名称、地址…"><kbd>/</kbd></div><button class="notification" data-action="followups" aria-label="查看待跟进门店">${icon('bell')}</button><span class="top-divider"></span><button class="user-switch" data-action="role" aria-label="${sharedMode?'工作账号':'切换演示身份'}"><span class="avatar">${esc(state.role==='admin'?'管':rep(state.repId).initials)}</span><span class="user-label"><strong>${esc(signedInUser?.name || (state.role==='admin'?'市场管理员':rep(state.repId).name))}</strong><small>${state.role==='admin'?'管理员':'业务员'}${sharedMode?' · 共享数据':' · 演示身份'}</small></span>${icon('down')}</button></header>
+    </aside><main class="main"><header class="topbar"><button class="mobile-toggle" data-action="mobile-menu" aria-label="展开导航">${icon('menu')}</button><div class="breadcrumb"><span>终端门店管理</span>${icon('chevron')}<b>${meta.title}</b></div><div class="top-search">${icon('search')}<input id="global-search" aria-label="搜索门店" placeholder="搜索门店名称、地址…"><kbd>/</kbd></div><button class="notification" data-action="followups" aria-label="查看待跟进门店">${icon('bell')}</button><span class="top-divider"></span><button class="user-switch" data-action="role" aria-label="${sharedMode?'切换登记身份':'切换演示身份'}"><span class="avatar">${esc(state.role==='admin'?'管':rep(state.repId).initials)}</span><span class="user-label"><strong>${esc(state.role==='admin'?'市场管理员':rep(state.repId).name)}</strong><small>${state.role==='admin'?'管理员':'业务员'} · ${sharedMode?'共享数据':'演示身份'}</small></span>${icon('down')}</button></header>
     <div class="page page-${state.page}"><div class="page-heading"><div><div class="eyebrow">${meta.en}</div><h1>${state.page==='outlets'&&state.town?esc(state.town)+'门店':meta.title}</h1><p class="page-description">${meta.desc}</p></div><div class="actions">${pageActions()}</div></div><div id="page-content"></div><footer class="page-footer"><span>${icon('shield')}力神咖啡 · 终端管理工作空间</span><span>${db.stores.some(s=>s.annotationIsDemo)?'真实名录 · 含演示标注':'真实名录'} · ${sharedMode?'团队共享':'仅保存在当前浏览器'}</span></footer></div></main>${mobileNav(state.page,icon)}</div>`;
   renderContent();
 }
@@ -372,7 +312,7 @@ function storeTable(stores) {
   return `${mobileStoreCards(stores,mobileHelpers)}<div class="table-scroll desktop-store-table"><table><thead><tr><th>门店名称 / 地址</th><th>乡镇 / 类型</th><th>铺货状态</th><th>门店级别</th><th>负责人</th><th>最近走访</th><th>操作</th></tr></thead><tbody>${stores.map(s=>`<tr><td><button class="store-cell" data-action="detail" data-id="${s.id}" style="text-align:left;padding:0"><span class="store-icon">${icon(s.type==='老爸茶店'?'coffee':'store')}</span><span><strong>${esc(s.name)}${s.annotationIsDemo?' <span class="badge demo">演示标注</span>':''}</strong><small>${esc(s.address)}</small></span></button></td><td>${esc(s.town)}<br><small class="text-muted" style="font-size:9px;display:block;margin-top:5px">${s.type}</small></td><td>${statusBadge(s.status)}</td><td>${gradeBadge(s.grade)}</td><td>${person(s.repId)}</td><td>${formatDate(s.lastVisitAt)}${s.lastVisitAt?`<small class="source-note" style="display:block">已走访${lastVisitIsDemo(s)?' · 演示':''}</small>`:''}</td><td>${canEdit(s)?`<button class="row-action" data-action="quick-tag" data-id="${s.id}">改标记</button><button class="row-action" data-action="visit" data-id="${s.id}">走访登记</button><button class="row-action muted" data-action="edit-store" data-id="${s.id}">编辑</button>`:`<button class="row-action" data-action="detail" data-id="${s.id}">查看档案</button>`}</td></tr>`).join('')}</tbody></table></div>`;
 }
 function visitTable(visits,compact=false) {
-  return `<div class="table-scroll"><table><thead><tr><th>走访门店</th><th>走访时间</th><th>业务员</th><th>门店状态</th>${compact?'':'<th>SKU / 排面</th>'}<th>陈列情况</th><th>操作</th></tr></thead><tbody>${visits.map(v=>{const s=storeById(v.storeId);return `<tr><td><div class="store-cell"><span class="store-icon">${icon(s.type==='老爸茶店'?'coffee':'store')}</span><span><strong>${esc(s.name)}${v.isDemo?' <span class="badge demo">演示走访</span>':''}</strong><small>${esc(s.town)} · ${s.type}</small></span></div></td><td>${formatDate(v.visitedAt,true)}${compact?'':`<small class="${v.locationSource?.startsWith('GPS')?'visit-location-tag':'no-gps'}" style="display:block;margin-top:5px">${v.locationSource?.startsWith('GPS')?'GPS 定位已记录':'未采集现场 GPS'}</small>`}</td><td>${person(v.repId)}</td><td>${statusBadge(v.status)}</td>${compact?'':`<td>${v.skuIds.length} 款 / ${v.facings} 面</td>`}<td>${esc(v.display)}</td><td><button class="row-action" data-action="visit-detail" data-id="${v.id}">查看详情</button></td></tr>`;}).join('')}</tbody></table></div>`;
+  return `<div class="table-scroll"><table><thead><tr><th>走访门店</th><th>走访时间</th><th>业务员</th><th>门店状态</th>${compact?'':'<th>SKU / 排面</th>'}<th>陈列情况</th><th>操作</th></tr></thead><tbody>${visits.map(v=>{const s=storeById(v.storeId);return `<tr><td><div class="store-cell"><span class="store-icon">${icon(s.type==='老爸茶店'?'coffee':'store')}</span><span><strong>${esc(s.name)}${v.isDemo?' <span class="badge demo">演示走访</span>':''}</strong><small>${esc(s.town)} · ${s.type}</small></span></div></td><td>${formatDate(v.visitedAt,true)}${compact?'':`<small class="${v.locationSource?.startsWith('GPS')?'visit-location-tag':'no-gps'}" style="display:block;margin-top:5px">${v.locationSource?.startsWith('GPS')?'GPS 定位已记录':'未采集现场 GPS'}</small>`}</td><td>${person(v.repId)}</td><td>${statusBadge(v.status)}</td>${compact?'':`<td>${(v.skuCount ?? v.skuIds.length)} 款 / ${v.facings} 面</td>`}<td>${esc(v.display)}</td><td><button class="row-action" data-action="visit-detail" data-id="${v.id}">查看详情</button></td></tr>`;}).join('')}</tbody></table></div>`;
 }
 function visitsPage() {
   const visits=filteredVisits(),start=(state.pageNumber-1)*8;
@@ -385,7 +325,7 @@ function pagination(count,size) {
 function emptyState(title,desc,button,action) {return `<div class="empty">${icon('store')}<h3>${title}</h3><p>${desc}</p><button class="btn secondary" data-action="${action}">${icon('plus')}${button}</button></div>`;}
 function selectedContent() {
   const s=storeById(state.selected);if(!s||(!sharedMode&&!canEdit(s)))return '<div class="empty">点击地图上的门店<br>查看详细档案</div>';
-  return `${mobileSelectedCard(s,mobileHelpers)}<div class="desktop-selected"><div class="store-selected"><div class="selected-store-heading">门店档案 <span class="badge demo">${s.locationSource?.startsWith('GPS')?'GPS 采集':s.catalogRecord?'地图名录':'位置待核实'}</span></div><div class="selected-header"><span class="store-icon">${icon('store')}</span><div><h3>${esc(s.name)}</h3><p>${s.type} · ${esc(s.town)}</p></div></div><div class="selected-meta">${statusBadge(s.status)}${gradeBadge(s.grade)}</div><div class="info-row">${icon('pin')}<span>${esc(s.address)}</span></div><div class="info-row">${icon('users')}<span>${esc(s.contact||'未登记联系人')} · 负责人 ${esc(rep(s.repId).name)}</span></div><div class="info-row">${icon('clock')}<span>最近走访 ${formatDate(s.lastVisitAt)}</span></div><div class="selected-metrics"><div><strong>${s.skuCount}</strong><small>产品 SKU</small></div><div><strong>${s.facings}</strong><small>陈列排面</small></div><div><strong>${db.visits.filter(v=>v.storeId===s.id).length}</strong><small>累计走访</small></div></div><div class="selected-actions">${canEdit(s)?`<button class="btn primary" data-action="quick-tag" data-id="${s.id}">${icon('pin')}快捷改标记</button><button class="btn secondary" data-action="visit" data-id="${s.id}">${icon('clipboard')}走访登记</button>`:`<button class="btn primary" data-action="detail" data-id="${s.id}">查看档案</button>`}<button class="btn secondary" data-action="navigate" data-id="${s.id}">${icon('navigation')}导航</button>${canEdit(s)?`<button class="btn secondary" data-action="edit-store" data-id="${s.id}">${icon('settings')}编辑档案</button>`:''}</div><div class="selected-note"><b>跟进备注</b>${esc(s.notes||'暂无备注')}</div></div></div>`;
+  return `${mobileSelectedCard(s,mobileHelpers)}<div class="desktop-selected"><div class="store-selected"><div class="selected-store-heading">门店档案 <span class="badge demo">${s.locationSource?.startsWith('GPS')?'GPS 采集':s.catalogRecord?'地图名录':'位置待核实'}</span></div><div class="selected-header"><span class="store-icon">${icon('store')}</span><div><h3>${esc(s.name)}</h3><p>${s.type} · ${esc(s.town)}</p></div></div><div class="selected-meta">${statusBadge(s.status)}${gradeBadge(s.grade)}</div><div class="info-row">${icon('pin')}<span>${esc(s.address)}</span></div><div class="info-row">${icon('users')}<span>${sharedMode?'':esc(s.contact||'未登记联系人')+' · '}负责人 ${esc(rep(s.repId).name)}</span></div><div class="info-row">${icon('clock')}<span>最近走访 ${formatDate(s.lastVisitAt)}</span></div><div class="selected-metrics"><div><strong>${s.skuCount}</strong><small>产品 SKU</small></div><div><strong>${s.facings}</strong><small>陈列排面</small></div><div><strong>${db.visits.filter(v=>v.storeId===s.id).length}</strong><small>累计走访</small></div></div><div class="selected-actions">${canEdit(s)?`<button class="btn primary" data-action="quick-tag" data-id="${s.id}">${icon('pin')}快捷改标记</button><button class="btn secondary" data-action="visit" data-id="${s.id}">${icon('clipboard')}走访登记</button>`:`<button class="btn primary" data-action="detail" data-id="${s.id}">查看档案</button>`}<button class="btn secondary" data-action="navigate" data-id="${s.id}">${icon('navigation')}导航</button>${canEdit(s)?`<button class="btn secondary" data-action="edit-store" data-id="${s.id}">${icon('settings')}编辑档案</button>`:''}</div><div class="selected-note"><b>跟进备注</b>${esc(s.notes||'暂无备注')}</div></div></div>`;
 }
 function updateSelected(){const el=$('#selected-store');if(el)el.innerHTML=selectedContent();}
 function analyticsPage(){
@@ -393,7 +333,7 @@ function analyticsPage(){
  return `${catalogNotice()}${statsGrid()}<div class="analytics-grid"><section class="panel"><div class="panel-header"><span class="panel-title">门店标记分布</span><span class="badge">实际登记</span></div><div class="chart-content"><div class="donut-layout"><div class="donut" style="background:conic-gradient(${stops})"><span>${stores.length}<small>真实门店名录</small></span></div><div class="legend-list">${keys.map((k,i)=>`<div class="legend-line"><i class="dot" style="color:${STATUS_META[k].color}"></i>${STATUS_META[k].label}<b>${counts[i]} 家</b></div>`).join('')}</div></div><p class="chart-note">铺货状态、分级与陈列以实际登记为准；未核实门店保持待走访。</p></div></section><section class="panel"><div class="panel-header"><span class="panel-title">数据采集进度</span></div><div class="settings-body"><h3>${c.total} 家去重门店</h3><p>来源：${esc(c.provider)}。${c.progress}，${c.completion}。<br>已检索乡镇 ${c.towns.length} 个：${esc(c.towns.join("、")||"尚未记录")}。<br>已明确乡镇 ${c.total-c.unassigned} 家，乡镇待核实 ${c.unassigned} 家，不推测归属。<br>累计真实走访 ${visits.length} 次。</p></div></section></div><section class="panel"><div class="panel-header"><span class="panel-title">名录乡镇分布</span><span class="source-note">乡镇依据地图地址与行政信息，待现场核实</span></div><div class="table-scroll"><table><thead><tr><th>乡镇</th><th>真实门店</th><th>未走访</th><th>人工已标记</th><th>待分级</th></tr></thead><tbody>${TOWN_OPTIONS.map(t=>{const ss=stores.filter(s=>s.town===t);return `<tr><td>${t}</td><td>${ss.length} 家</td><td>${ss.filter(s=>s.status==='unvisited').length} 家</td><td>${ss.filter(s=>s.userAnnotation).length} 家</td><td>${ss.filter(s=>s.grade==='ungraded').length} 家</td></tr>`;}).join('')}</tbody></table></div></section>`;
 }
 function teamPage() {
-  return `<div class="notice">${icon('info')}<span>${sharedMode?'管理员可分配门店负责人，团队成员可查看共享记录。':'当前提供演示身份切换与门店负责人分配。正式上线时需接入账号登录，并由服务端执行管理员与业务员权限。'}</span></div><div class="staff-grid">${REPS.filter(r=>state.role==='admin'||r.id===state.repId).map(r=>{const ss=baseStores().filter(s=>s.repId===r.id),vv=visibleVisits().filter(v=>v.repId===r.id);return `<section class="staff-card"><div class="staff-card-header"><span class="avatar">${esc(r.initials)}</span><div><h3>${esc(r.name)}</h3><p>市场业务员 · 琼海试点</p></div><span class="badge lime" style="margin-left:auto">${sharedMode?(r.active?'已启用':'历史身份'):'演示'}</span></div><div class="staff-card-stats"><div><strong>${ss.length}</strong><small>负责门店</small></div><div><strong>${vv.length}</strong><small>累计走访</small></div></div><p style="margin-bottom:18px;line-height:1.8">负责区域：${[...new Set(ss.map(s=>s.town))].join('、')||'暂无'}</p><button class="btn secondary" data-action="rep-stores" data-id="${r.id}" style="width:100%">查看负责门店 ${icon('arrow')}</button></section>`;}).join('')}</div>`;
+  return `<div class="notice">${icon('info')}<span>${sharedMode?'这里按业务员查看门店和走访统计。':'当前提供演示身份切换与门店负责人分配。正式上线时需接入账号登录，并由服务端执行管理员与业务员权限。'}</span></div><div class="staff-grid">${REPS.filter(r=>state.role==='admin'||r.id===state.repId).map(r=>{const ss=baseStores().filter(s=>s.repId===r.id),vv=visibleVisits().filter(v=>v.repId===r.id);return `<section class="staff-card"><div class="staff-card-header"><span class="avatar">${esc(r.initials)}</span><div><h3>${esc(r.name)}</h3><p>市场业务员 · 琼海试点</p></div><span class="badge lime" style="margin-left:auto">${sharedMode?'业务员':'演示'}</span></div><div class="staff-card-stats"><div><strong>${ss.length}</strong><small>负责门店</small></div><div><strong>${vv.length}</strong><small>累计走访</small></div></div><p style="margin-bottom:18px;line-height:1.8">负责区域：${[...new Set(ss.map(s=>s.town))].join('、')||'暂无'}</p><button class="btn secondary" data-action="rep-stores" data-id="${r.id}" style="width:100%">查看负责门店 ${icon('arrow')}</button></section>`;}).join('')}</div>`;
 }
 function sharePanel() {
   const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname);
@@ -405,19 +345,10 @@ function settingsPage(){
  return `<div class="settings-grid"><div><section class="panel"><div class="panel-header"><span class="panel-title">腾讯地图 · ${APP_CONFIG.mapKeyName}</span><span class="badge lime">已配置网页地图 Key</span></div><div class="settings-body"><form id="key-form"><label for="tencent-key">JavaScript GL Key</label><input class="field-input key-input" id="tencent-key" name="tencentKey" autocomplete="off" value="${esc(db.settings.tencentKey)}"><p>已启用腾讯、百度自动选图，加载慢或失败时切换备用底图。此处可修改并测试腾讯 Key；两家网页 Key 均需授权站点域名，地点检索额度单独计算。</p><div class="actions" style="margin-top:17px"><button class="btn primary" type="submit">保存并测试地图</button><button class="btn secondary" type="button" data-action="clear-key">清除 Key</button></div><div id="key-status" class="key-status" aria-live="polite"></div></form><div class="mini-map" id="key-test-map" hidden></div></div></section><section class="panel" style="margin-top:20px"><div class="panel-header"><span class="panel-title">真实名录来源</span><span class="badge">${c.badge}</span></div><div class="settings-body"><h3>琼海市 ${c.total} 家茶饮相关门店</h3><p>来源：${esc(c.provider)}<br>采集：${formatDate(CATALOG_META.fetchedAt,true)} · GCJ-02 坐标<br>${c.progress}，${c.completion}。<br>已检索乡镇 ${c.towns.length} 个：${esc(c.towns.join("、")||"尚未记录")}。<br>此名录不是线下普查，地图遗漏、停业与更新延迟需现场核实。<br>乡镇归属未明确的 ${c.unassigned} 家标为“乡镇待核实”。</p><p style="margin-top:14px">名称、地址、电话和坐标为地图信息；铺货、陈列、分级与联系人不会从地图推定。</p><a class="btn text" href="./CATALOG_GUIDE.md" target="_blank" rel="noopener">名录范围与补齐说明 ↗</a></div></section><section class="panel" style="margin-top:20px"><div class="panel-header"><span class="panel-title">业务标记规则</span><span class="badge demo">达标标准待确认</span></div><div class="settings-body"><table class="standards-table"><tbody>${Object.entries(STATUS_META).map(([k,v])=>`<tr><td>${statusBadge(k)}</td><td>${v.description}</td></tr>`).join('')}</tbody></table><p style="margin-top:14px">A ★ / B ▲ / C ●。未走访默认灰色，未分级显示 ○。正式达标和分级标准尚未提供，保留人工修改。</p></div></section></div><div>${sharePanel()}<section class="panel" style="margin-top:20px"><div class="panel-header"><span class="panel-title">业务数据与备份</span></div><div class="settings-body"><p>首次使用从真实门店名录开始，走访、分级与陈列均为空白。读取本机旧数据或恢复备份时会自动清理仅演示标记与走访，人工登记、照片和真实走访保留。</p>${state.role==='admin'&&(preview.annotationsToClear||preview.visitsToDelete)?`<div class="actions" style="margin-top:17px"><button class="btn danger" data-action="clear-demo">${icon('minus')}清理旧版演示数据</button></div>`:''}<div class="settings-section"><h3>浏览器数据备份</h3><p>门店标记和照片暂存在当前浏览器，不会自动共享给其他客户或业务员。JSON 备份含完整记录及网页地图 Key。</p><div class="actions" style="margin-top:17px"><button class="btn secondary" data-action="backup">${icon('download')}导出 JSON 备份</button>${state.role==='admin'?'<button class="btn secondary" data-action="import">恢复备份</button>':''}</div></div></div></section></div></div>`;
 }
 function sharedSettingsPage() {
-  const localAvailable = hasLocalWorkspace();
-  return `<div class="settings-grid"><section class="panel">
-    <div class="panel-header"><span class="panel-title">共享工作台</span><span class="badge lime">团队数据</span></div>
-    <div class="settings-body"><p>团队账号可查看已同步的门店标注、走访和照片。业务员可登记负责或尚未分配的门店。</p>
-    <div class="actions" style="margin-top:17px"><button class="btn secondary" data-action="refresh-workspace">${icon('refresh')}刷新共享数据</button><button class="btn secondary" data-action="workspace-logout">退出登录</button></div></div>
-  </section><section class="panel">
-    <div class="panel-header"><span class="panel-title">业务数据与备份</span></div>
-    <div class="settings-body"><p>导入旧版记录会按门店和走访编号合并，服务器已有的更新优先。发现冲突时保留原备份以便核对。</p>
-    <div class="actions" style="margin-top:17px">${state.role==='admin'?`<button class="btn secondary" data-action="backup">${icon('download')}导出 JSON 备份</button>`:''}
-    ${state.role==='admin'?'<button class="btn secondary" data-action="import">导入旧版 JSON</button>':''}
-    ${localAvailable?'<button class="btn secondary" data-action="export-local">导出本机旧数据</button>':''}
-    ${state.role==='admin'&&localAvailable?'<button class="btn secondary" data-action="import-local">导入本机旧数据</button>':''}</div></div>
-  </section></div>`;
+  return `<section class="panel"><div class="panel-header"><span class="panel-title">业务数据与备份</span></div>
+    <div class="settings-body"><p>已保存的门店标注、走访和照片可在其他浏览器查看。</p>
+    <div class="actions" style="margin-top:17px"><button class="btn secondary" data-action="refresh-workspace">${icon('refresh')}刷新数据</button>
+    ${hasLocalWorkspace()?'<button class="btn secondary" data-action="export-local">导出本机旧数据</button>':''}</div></div></section>`;
 }
 
 // Drawers and forms are mounted independently so edits do not interrupt the map.
@@ -509,7 +440,7 @@ function openPhotoViewer(src,title='现场照片'){
 function storeForm(id) {
   const existing=storeById(id);if(id&&!canEdit(existing)){notify('当前身份无权编辑此门店',true);return;}
   const s=existing||{name:'',town:state.town||'嘉积镇',type:'茶饮店',address:'',contact:'',phone:'',repId:state.role==='rep'?state.repId:'',status:'unvisited',grade:'ungraded',lng:'',lat:'',display:'未登记',skuCount:0,facings:0,notes:''};
-  openDrawer(id?'编辑门店':'登记一家新门店','完善终端档案，标记门店位置。带 * 的项目为必填。',`<div id="form-error"></div><div class="form-grid">${field('门店名称','name',s.name,'text','required maxlength="60" placeholder="例如：万泉里老爸茶"')}${selectField('门店类型','type',STORE_TYPES,s.type)}${selectField('所属乡镇','town',TOWN_OPTIONS,s.town)}${selectField('门店级别','grade',['ungraded','A','B','C'].map(g=>({value:g,label:`${GRADE_META[g].symbol} ${GRADE_META[g].label}`})),s.grade)}<div class="field full"><label for="f-address">详细地址 <span class="required">*</span></label><input id="f-address" name="address" class="field-input" required maxlength="180" placeholder="填写街道、门牌号或地标" value="${esc(s.address)}"></div>${field('联系人','contact',s.contact,'text','maxlength="30"')}${field('联系电话','phone',s.phone,'tel','maxlength="25" placeholder="选填"')}${state.role==='admin'?selectField('负责业务员','repId',[{value:'',label:'未分配'},...REPS.map(r=>({value:r.id,label:r.name}))],s.repId):`<input type="hidden" name="repId" value="${esc(sharedMode && existing ? existing.repId : state.repId)}">`}${statusChoices(s.status)}<div class="form-divider">${icon('pin')}门店位置 <button class="btn text" type="button" data-action="store-gps" style="margin-left:auto">${icon('location')}获取当前位置</button></div>${field('经度（GCJ-02）','lng',s.lng,'number','required min="73" max="135" step="any" placeholder="110.469200"')}${field('纬度（GCJ-02）','lat',s.lat,'number','required min="3" max="54" step="any" placeholder="19.246900"')}<div class="field full"><div class="location-result" id="store-location-result">${id?`当前来源：${esc(s.locationSource||'演示坐标 / 待核实')}`:'可获取 GPS、填写 GCJ-02 坐标，或在下方示意图点击选点。示意选点仅供演示。'}</div><div class="mini-map"><div id="form-map"></div></div><small>GPS 获取后已转为 GCJ-02；请在门店现场核实。示意底图无法用于验证真实地址。</small></div><div class="form-divider">${icon('store')}当前陈列档案</div>${field('产品 SKU 数量','skuCount',s.skuCount,'number','required min="0" max="100" step="1"')}${field('陈列排面','facings',s.facings,'number','required min="0" max="999" step="1"')}${selectField('陈列位置','display',['未登记','未陈列','货架陈列','端架陈列','收银台陈列'],s.display)}<div class="field full"><label for="f-notes">门店备注</label><textarea class="field-input" id="f-notes" name="notes" maxlength="600" placeholder="记录铺货意向、补货需求、下次跟进事项…">${esc(s.notes)}</textarea></div><div class="field full">${storePhotosEditor(normalizeStorePhotos(s))}</div></div>`,`${id&&state.role==='admin'?`<button class="btn danger small" type="button" data-action="delete-store" data-id="${id}">删除门店</button>`:`<span class="source-note">${sharedMode?'保存到团队工作台':'本地保存 · 演示环境'}</span>`}<div class="actions"><button class="btn secondary" type="button" data-action="close-modal">取消</button><button class="btn primary" type="submit">${icon('check')}保存门店</button></div>`,'store-form');
+  openDrawer(id?'编辑门店':'登记一家新门店','完善终端档案，标记门店位置。带 * 的项目为必填。',`<div id="form-error"></div><div class="form-grid">${field('门店名称','name',s.name,'text','required maxlength="60" placeholder="例如：万泉里老爸茶"')}${selectField('门店类型','type',STORE_TYPES,s.type)}${selectField('所属乡镇','town',TOWN_OPTIONS,s.town)}${selectField('门店级别','grade',['ungraded','A','B','C'].map(g=>({value:g,label:`${GRADE_META[g].symbol} ${GRADE_META[g].label}`})),s.grade)}<div class="field full"><label for="f-address">详细地址 <span class="required">*</span></label><input id="f-address" name="address" class="field-input" required maxlength="180" placeholder="填写街道、门牌号或地标" value="${esc(s.address)}"></div>${sharedMode?'':field('联系人','contact',s.contact,'text','maxlength="30"')+field('联系电话','phone',s.phone,'tel','maxlength="25" placeholder="选填"')}${state.role==='admin'?selectField('负责业务员','repId',[{value:'',label:'未分配'},...REPS.map(r=>({value:r.id,label:r.name}))],s.repId):`<input type="hidden" name="repId" value="${esc(sharedMode && existing ? existing.repId : state.repId)}">`}${statusChoices(s.status)}<div class="form-divider">${icon('pin')}门店位置 <button class="btn text" type="button" data-action="store-gps" style="margin-left:auto">${icon('location')}获取当前位置</button></div>${field('经度（GCJ-02）','lng',s.lng,'number','required min="73" max="135" step="any" placeholder="110.469200"')}${field('纬度（GCJ-02）','lat',s.lat,'number','required min="3" max="54" step="any" placeholder="19.246900"')}<div class="field full"><div class="location-result" id="store-location-result">${id?`当前来源：${esc(s.locationSource||'演示坐标 / 待核实')}`:'可获取 GPS、填写 GCJ-02 坐标，或在下方示意图点击选点。示意选点仅供演示。'}</div><div class="mini-map"><div id="form-map"></div></div><small>GPS 获取后已转为 GCJ-02；请在门店现场核实。示意底图无法用于验证真实地址。</small></div><div class="form-divider">${icon('store')}当前陈列档案</div>${field('产品 SKU 数量','skuCount',s.skuCount,'number','required min="0" max="100" step="1"')}${field('陈列排面','facings',s.facings,'number','required min="0" max="999" step="1"')}${selectField('陈列位置','display',['未登记','未陈列','货架陈列','端架陈列','收银台陈列'],s.display)}<div class="field full"><label for="f-notes">门店备注</label><textarea class="field-input" id="f-notes" name="notes" maxlength="600" placeholder="记录铺货意向、补货需求、下次跟进事项…">${esc(s.notes)}</textarea></div><div class="field full">${storePhotosEditor(normalizeStorePhotos(s))}</div></div>`,`${id&&state.role==='admin'&&!sharedMode?`<button class="btn danger small" type="button" data-action="delete-store" data-id="${id}">删除门店</button>`:`<span class="source-note">${sharedMode?'保存到团队工作台':'本地保存 · 演示环境'}</span>`}<div class="actions"><button class="btn secondary" type="button" data-action="close-modal">取消</button><button class="btn primary" type="submit">${icon('check')}保存门店</button></div>`,'store-form');
   activeModal={type:'store',id,storePhotos:normalizeStorePhotos(s),processingPhotos:false,locationSource:s.locationSource|| (id?'演示坐标 / 待核实':'手动填写 GCJ-02'),accuracy:s.accuracy||null,gpsCoords:null};
   formMap=new StoreMap($('#form-map'),{onCoordinate:pos=>{if(activeModal?.type!=='store')return;$('#f-lng').value=pos.lng.toFixed(6);$('#f-lat').value=pos.lat.toFixed(6);const providerName={tencent:'腾讯地图',baidu:'百度地图',amap:'高德地图'}[pos.source];activeModal.locationSource=providerName?`${providerName}选点（GCJ-02）`:'示意图选点（待现场核实）';activeModal.accuracy=null;activeModal.gpsCoords=null;$('#store-location-result').textContent=`${activeModal.locationSource}：${pos.lng.toFixed(6)}, ${pos.lat.toFixed(6)}`;formMap.setStores([{...s,id:'draft',lng:pos.lng,lat:pos.lat,name:$('#f-name').value||'新门店'}]);}});
   if(id){formMap.setStores([s]);formMap.setCenter(s.lng,s.lat);}if(db.settings.tencentKey)activateMap(formMap);
@@ -523,17 +454,17 @@ function visitForm(storeId) {
 function showDetail(id) {
   const s=storeById(id);if(!s || (!sharedMode && !canEdit(s)))return;
   const visits=db.visits.filter(v=>v.storeId===id).sort((a,b)=>new Date(b.visitedAt)-new Date(a.visitedAt));
-  openDrawer(s.name,`${s.town} · ${s.type} · ${s.id}`,`<div class="detail-section"><div class="detail-status">${statusBadge(s.status)}${gradeBadge(s.grade)}${s.annotationIsDemo?'<span class="badge demo">演示业务标注 · 未核实</span>':''}</div><dl class="detail-info" style="margin-top:23px"><div class="full"><dt>详细地址</dt><dd>${esc(s.address)}</dd></div><div><dt>负责业务员</dt><dd>${esc(rep(s.repId).name)}</dd></div><div><dt>联系人</dt><dd>${esc(s.contact||'未登记')}</dd></div><div><dt>联系电话</dt><dd>${esc(s.phone||'未登记')}</dd></div><div><dt>最近走访</dt><dd>${formatDate(s.lastVisitAt,true)}${lastVisitIsDemo(s)?' <span class="badge demo">演示走访</span>':''}</dd></div><div class="full"><dt>门店坐标（GCJ-02）</dt><dd>${Number(s.lng).toFixed(6)}, ${Number(s.lat).toFixed(6)}<small class="source-note" style="display:block">${esc(s.locationSource||'演示坐标 / 待现场核实')}</small></dd></div></dl></div><div class="detail-section"><h3>当前产品与陈列</h3><div class="selected-metrics" style="margin-top:0"><div><strong>${s.skuCount}</strong><small>在售 SKU</small></div><div><strong>${s.facings}</strong><small>陈列排面</small></div><div><strong>${visits.length}</strong><small>累计走访</small></div></div><p class="source-note" style="margin-top:17px">陈列位置：${esc(s.display)}<br>跟进备注：${esc(s.notes||'暂无')}</p></div><div class="detail-section"><div class="photo-manager-heading"><h3>门店照片</h3>${canEdit(s)?`<button type="button" class="btn primary" data-action="store-photos" data-id="${s.id}">${icon('camera')}拍照 / 管理</button>`:''}</div>${Object.keys(PHOTO_GROUPS).map(group=>storePhotoGroup(group,normalizeStorePhotos(s))).join('')}</div><div class="detail-section"><h3>走访动态</h3>${visits.length?`<div class="timeline">${visits.map(v=>timelineItem(v)).join('')}</div>`:'<p class="source-note">尚无走访，登记第一条现场记录吧。</p>'}</div>`,`<button class="btn secondary" data-action="navigate" data-id="${s.id}">${icon('navigation')}打开导航</button>${canEdit(s)?`<div class="actions"><button class="btn secondary" data-action="edit-store" data-id="${s.id}">编辑档案</button><button class="btn primary" data-action="visit" data-id="${s.id}">${icon('clipboard')}登记走访</button></div>`:'<span class="source-note">由其他业务员负责</span>'}`);
+  openDrawer(s.name,`${s.town} · ${s.type} · ${s.id}`,`<div class="detail-section"><div class="detail-status">${statusBadge(s.status)}${gradeBadge(s.grade)}${s.annotationIsDemo?'<span class="badge demo">演示业务标注 · 未核实</span>':''}</div><dl class="detail-info" style="margin-top:23px"><div class="full"><dt>详细地址</dt><dd>${esc(s.address)}</dd></div><div><dt>负责业务员</dt><dd>${esc(rep(s.repId).name)}</dd></div>${sharedMode?'':`<div><dt>联系人</dt><dd>${esc(s.contact||'未登记')}</dd></div><div><dt>联系电话</dt><dd>${esc(s.phone||'未登记')}</dd></div>`}<div><dt>最近走访</dt><dd>${formatDate(s.lastVisitAt,true)}${lastVisitIsDemo(s)?' <span class="badge demo">演示走访</span>':''}</dd></div><div class="full"><dt>门店坐标（GCJ-02）</dt><dd>${Number(s.lng).toFixed(6)}, ${Number(s.lat).toFixed(6)}<small class="source-note" style="display:block">${esc(s.locationSource||'演示坐标 / 待现场核实')}</small></dd></div></dl></div><div class="detail-section"><h3>当前产品与陈列</h3><div class="selected-metrics" style="margin-top:0"><div><strong>${s.skuCount}</strong><small>在售 SKU</small></div><div><strong>${s.facings}</strong><small>陈列排面</small></div><div><strong>${visits.length}</strong><small>累计走访</small></div></div><p class="source-note" style="margin-top:17px">陈列位置：${esc(s.display)}<br>跟进备注：${esc(s.notes||'暂无')}</p></div><div class="detail-section"><div class="photo-manager-heading"><h3>门店照片</h3>${canEdit(s)?`<button type="button" class="btn primary" data-action="store-photos" data-id="${s.id}">${icon('camera')}拍照 / 管理</button>`:''}</div>${Object.keys(PHOTO_GROUPS).map(group=>storePhotoGroup(group,normalizeStorePhotos(s))).join('')}</div><div class="detail-section"><h3>走访动态</h3>${visits.length?`<div class="timeline">${visits.map(v=>timelineItem(v)).join('')}</div>`:'<p class="source-note">尚无走访，登记第一条现场记录吧。</p>'}</div>`,`<button class="btn secondary" data-action="navigate" data-id="${s.id}">${icon('navigation')}打开导航</button>${canEdit(s)?`<div class="actions"><button class="btn secondary" data-action="edit-store" data-id="${s.id}">编辑档案</button><button class="btn primary" data-action="visit" data-id="${s.id}">${icon('clipboard')}登记走访</button></div>`:'<span class="source-note">由其他业务员负责</span>'}`);
   activeModal={type:'detail',id};
 }
-function timelineItem(v) {return `<div class="timeline-item"><h4>${formatDate(v.visitedAt,true)} · ${esc(rep(v.repId).name)}${v.isDemo?' <span class="badge demo">演示走访</span>':''}</h4><div style="margin-top:10px;display:flex;gap:9px">${statusBadge(v.status)}${gradeBadge(v.grade)}</div><p>${v.skuIds.length} 款 SKU · ${v.facings} 个排面 · ${esc(v.display)} · 库存${esc(v.stock)}<br>${esc(v.notes||'无补充备注')}<br><span class="source-note">${esc(v.locationSource||'未采集现场 GPS')}${v.accuracy?` · 精度约 ${Math.round(v.accuracy)} 米`:''}${v.locationSource?.startsWith('GPS')?`<br>GCJ-02：${v.lng.toFixed(6)}, ${v.lat.toFixed(6)}`:''}</span></p>${photoGallery(v.photos)}</div>`;}
+function timelineItem(v) {return `<div class="timeline-item"><h4>${formatDate(v.visitedAt,true)} · ${esc(rep(v.repId).name)}${v.isDemo?' <span class="badge demo">演示走访</span>':''}</h4><div style="margin-top:10px;display:flex;gap:9px">${statusBadge(v.status)}${gradeBadge(v.grade)}</div><p>${(v.skuCount ?? v.skuIds.length)} 款 SKU · ${v.facings} 个排面 · ${esc(v.display)} · 库存${esc(v.stock)}<br>${esc(v.notes||'无补充备注')}<br><span class="source-note">${esc(v.locationSource||'未采集现场 GPS')}${v.accuracy?` · 精度约 ${Math.round(v.accuracy)} 米`:''}${v.locationSource?.startsWith('GPS')?`<br>GCJ-02：${v.lng.toFixed(6)}, ${v.lat.toFixed(6)}`:''}</span></p>${photoGallery(v.photos)}</div>`;}
 function photoGallery(photos) {return photos?.length?`<div class="timeline-photos">${photos.map((p,i)=>`<button data-action="view-photo" data-photo="${esc(p)}" aria-label="查看现场照片 ${i+1}" style="padding:0"><img ${photoSource(p)} alt="现场登记照片 ${i+1}" loading="lazy"></button>`).join('')}</div>`:'';}
 function showVisit(id) {
   const v=visibleVisits().find(v=>v.id===id);if(!v)return;const s=storeById(v.storeId);
-  openDrawer('走访详情',`${s.name} · ${formatDate(v.visitedAt,true)}`,`<div class="notice">${icon('clipboard')}<span>${v.isDemo?'本条为虚构演示走访，时间、业务员和业务状态均为模拟，不代表真实到店。':'以下信息为本次走访提交时的记录，后续门店档案变更不影响此记录。'}</span></div>${timelineItem(v)}<div class="detail-section"><h3>在售产品</h3><p class="source-note">${v.skuIds.map(id=>PRODUCTS.find(p=>p.id===id)?.name||id).map(esc).join('、')||'无在售力神产品'}</p></div><div class="detail-section"><h3>定位记录</h3><p class="source-note">${esc(v.locationSource||'未采集现场 GPS')}<br>${v.locationSource?.startsWith('GPS')?`坐标（GCJ-02）：${v.lng.toFixed(6)}, ${v.lat.toFixed(6)}<br>估算精度：约 ${Math.round(v.accuracy)} 米`:'未记录 GPS 定位证据；门店档案坐标不代表本次现场到访。'}</p></div>`,`<button class="btn secondary" data-action="detail" data-id="${s.id}">查看门店档案</button>${canEdit(s)?`<button class="btn primary" data-action="visit" data-id="${s.id}">再次走访 ${icon('arrow')}</button>`:''}`);
+  openDrawer('走访详情',`${s.name} · ${formatDate(v.visitedAt,true)}`,`<div class="notice">${icon('clipboard')}<span>${v.isDemo?'本条为虚构演示走访，时间、业务员和业务状态均为模拟，不代表真实到店。':'以下信息为本次走访提交时的记录，后续门店档案变更不影响此记录。'}</span></div>${timelineItem(v)}<div class="detail-section"><h3>在售产品</h3><p class="source-note">${v.skuIds.map(id=>PRODUCTS.find(p=>p.id===id)?.name||id).map(esc).join('、')||'无在售力神产品'}</p></div><div class="detail-section"><h3>定位记录</h3><p class="source-note">${esc(v.locationSource||'未采集现场 GPS')}<br>${sharedMode?'门店位置可从门店档案查看。':v.locationSource?.startsWith('GPS')?`坐标（GCJ-02）：${v.lng.toFixed(6)}, ${v.lat.toFixed(6)}<br>估算精度：约 ${Math.round(v.accuracy)} 米`:'未记录 GPS 定位证据；门店档案坐标不代表本次现场到访。'}</p></div>`,`<button class="btn secondary" data-action="detail" data-id="${s.id}">查看门店档案</button>${canEdit(s)?`<button class="btn primary" data-action="visit" data-id="${s.id}">再次走访 ${icon('arrow')}</button>`:''}`);
   activeModal={type:'visit-detail',id};
 }
-function roleDialog() {openSmallModal('切换演示身份','用于体验不同工作视角。当前未接入真实登录及服务端权限。',`<div class="role-choices"><button class="role-choice ${state.role==='admin'?'active':''}" data-role="admin"><span class="avatar">管</span><span><strong>市场管理员</strong><small>查看全部门店、分配负责人、备份与恢复</small></span>${icon('chevron')}</button>${REPS.map(r=>`<button class="role-choice ${state.role==='rep'&&state.repId===r.id?'active':''}" data-role="rep" data-id="${r.id}"><span class="avatar">${r.initials}</span><span><strong>${r.name} · 业务员</strong><small>查看负责门店，登记走访与调整状态</small></span>${icon('chevron')}</button>`).join('')}</div><p class="role-note">演示身份不会产生真实账号，浏览器中的原始数据仍可访问。</p>`);}
+function roleDialog() {openSmallModal(sharedMode?'切换登记身份':'切换演示身份',sharedMode?'选择登记时显示的业务员名称。':'用于体验不同工作视角。当前未接入真实登录及服务端权限。',`<div class="role-choices"><button class="role-choice ${state.role==='admin'?'active':''}" data-role="admin"><span class="avatar">管</span><span><strong>市场管理员</strong><small>${sharedMode?'查看全部门店、登记及编辑资料':'查看全部门店、分配负责人、备份与恢复'}</small></span>${icon('chevron')}</button>${REPS.map(r=>`<button class="role-choice ${state.role==='rep'&&state.repId===r.id?'active':''}" data-role="rep" data-id="${r.id}"><span class="avatar">${r.initials}</span><span><strong>${r.name} · 业务员</strong><small>查看负责门店，登记走访与调整状态</small></span>${icon('chevron')}</button>`).join('')}</div><p class="role-note">${sharedMode?'保存的登记会同步到其他浏览器。':'演示身份不会产生真实账号，浏览器中的原始数据仍可访问。'}</p>`);}
 
 // Geographic evidence is only stored after an explicit user action.
 async function captureLocation(button,mode) {
@@ -590,7 +521,7 @@ async function saveStore(form) {
   if(activeModal?.processingPhotos){formError('照片正在处理，请稍后保存。');return;}
   try{validateStorePhotos({photos:activeModal.storePhotos},{allowSharedReferences:sharedMode});}catch(error){formError(error.message);return;}
   const f=new FormData(form),id=activeModal.id||uid('store'),existing=storeById(activeModal.id);if(existing&&!canEdit(existing))return;
-  const s={...existing,photos:structuredClone(activeModal.storePhotos),id,name:f.get('name').trim(),town:f.get('town'),type:f.get('type'),address:f.get('address').trim(),contact:f.get('contact').trim(),phone:f.get('phone').trim(),repId:f.get('repId'),status:f.get('status'),grade:f.get('grade'),lng:Number(f.get('lng')),lat:Number(f.get('lat')),skuCount:Number(f.get('skuCount')),facings:Number(f.get('facings')),display:f.get('display'),notes:f.get('notes').trim(),lastVisitAt:existing?.lastVisitAt||'',monthlySales:existing?.monthlySales||0,createdAt:existing?.createdAt||new Date().toISOString(),isDemo:false,annotationIsDemo:false,userAnnotation:true,annotationSource:'user',annotationNotice:'',updatedAt:new Date().toISOString(),locationSource:activeModal.locationSource,accuracy:activeModal.accuracy};
+  const s={...existing,photos:structuredClone(activeModal.storePhotos),id,name:f.get('name').trim(),town:f.get('town'),type:f.get('type'),address:f.get('address').trim(),contact:String(f.get('contact')||'').trim(),phone:String(f.get('phone')||'').trim(),repId:f.get('repId'),status:f.get('status'),grade:f.get('grade'),lng:Number(f.get('lng')),lat:Number(f.get('lat')),skuCount:Number(f.get('skuCount')),facings:Number(f.get('facings')),display:f.get('display'),notes:f.get('notes').trim(),lastVisitAt:existing?.lastVisitAt||'',monthlySales:existing?.monthlySales||0,createdAt:existing?.createdAt||new Date().toISOString(),isDemo:false,annotationIsDemo:false,userAnnotation:true,annotationSource:'user',annotationNotice:'',updatedAt:new Date().toISOString(),locationSource:activeModal.locationSource,accuracy:activeModal.accuracy};
   if(!s.name||!s.address){formError('请填写门店名称和详细地址。');return;}
   if(!Number.isFinite(s.lng)||!Number.isFinite(s.lat)||s.lng<73||s.lng>135||s.lat<3||s.lat>54){formError('请输入中国境内有效的 GCJ-02 经纬度，或获取当前位置。');return;}
   if(s.status==='red'&&(s.skuCount>0||s.facings>0||s.display!=='未陈列')){formError('未铺货门店应为 0 款 SKU、0 个排面和未陈列；有产品请选择待提升或已达标。');return;}
@@ -620,9 +551,7 @@ function exportCSV(){
 }
 async function backup(){
   try {
-    const data=sharedMode
-      ? {...await sharedRequest('backup'),settings:{...db.settings,tencentKey:''}}
-      : state.role==='admin'?db:{...db,stores:baseStores(),visits:visibleVisits(),settings:{...db.settings,tencentKey:''}};
+    const data=state.role==='admin'?db:{...db,stores:baseStores(),visits:visibleVisits(),settings:{...db.settings,tencentKey:''}};
     download(`力神门店备份_${localDay()}.json`,'application/json',JSON.stringify({version:1,exportedAt:new Date().toISOString(),...data},null,2));
     notify('JSON 备份已导出');
   } catch (error) { notify(`导出失败：${error.message}`,true); }
@@ -649,57 +578,9 @@ function validateData(data) {
 }
 async function importBackup(file){
   if(state.role!=='admin')return;if(file.size>12*1024*1024){notify('备份文件请小于 12MB。',true);return;}
-  if (sharedMode) {
-    try { previewWorkspaceImport(JSON.parse(await file.text())); }
-    catch (error) { notify(`无法读取备份：${error.message}`,true); }
-    return;
-  }
+  if (sharedMode) return;
   try{const parsed=JSON.parse(await file.text());validateData(parsed);const data=clearDemoAnnotations(migrateCatalog(parsed));validateData(data);openSmallModal('恢复这份备份？',`恢复后包含 ${data.stores.length} 家门店、${data.visits.length} 条真实走访；旧版名录自动升级，仅演示标记与走访已清理，人工登记和照片保留。恢复会覆盖本浏览器当前数据，请先导出当前备份。`,`<div class="actions" style="margin-top:23px"><button class="btn secondary" data-action="backup">先导出当前数据</button><button class="btn primary" id="confirm-import">恢复这份备份</button></div>`);$('#confirm-import').addEventListener('click',()=>{try{localStorage.setItem(STORAGE_KEY,assertDatasetStorageBudget(data));db=data;closeModal();Object.assign(state,{pageNumber:1,selected:null});render();notify('备份已恢复');}catch{notify('恢复失败，浏览器存储空间不足。',true);}});}
   catch(error){notify(`无法恢复：${error.message}`,true);}
-}
-function importLocalWorkspace() {
-  if (!sharedMode || state.role !== 'admin') return;
-  try {
-    const saved = localStorage.getItem(STORAGE_KEY);
-    if (!saved) { notify('这个浏览器没有旧版登记可导入。');return; }
-    previewWorkspaceImport(JSON.parse(saved));
-  } catch (error) { notify(`无法读取本机记录：${error.message}`,true); }
-}
-function previewWorkspaceImport(dataset) {
-  if (!sharedMode || state.role !== 'admin') return;
-  validateData(dataset);
-  const payload = buildLegacyImport(dataset,createSeedData());
-  if (!payload.stores.length && !payload.visits.length) {notify('这份备份中没有可导入的人工登记。');return;}
-  openSmallModal('合并导入旧版记录？',
-    `识别出 ${payload.stores.length} 家相关门店、${payload.visits.length} 条真实走访。已存在的服务器修改会保留，原备份请继续留存。`,
-    '<div class="actions" style="margin-top:18px"><button class="btn primary" id="confirm-shared-import">合并导入</button></div>');
-  const button = $('#confirm-shared-import');
-  button.onclick = async () => {
-    if (saving) return;
-    saving = true;
-    refreshEpoch++;
-    button.disabled = true;
-    button.textContent = '正在导入…';
-    try {
-      const result = await sharedRequest('import',{method:'POST',body:payload});
-      closeModal();
-      saving = false;
-      await refreshWorkspace({interactive:true}).catch(()=>{});
-      if (!signedInUser) return;
-      const conflicts = result.conflicts || [];
-      openSmallModal('旧版记录已处理',
-        `已导入 ${result.importedStores} 家门店、${result.importedVisits} 条走访。跳过 ${result.skippedStores || 0} 家门店和 ${result.skippedVisits || 0} 条走访。`,
-        conflicts.length ? `<p style="margin-top:14px">有 ${conflicts.length} 条冲突需要核对。${conflicts.slice(0,5).map(item=>esc(item.id)).join('、')}</p>` : '');
-    } catch (error) {
-      notify(`导入未确认：${error.message}。可用同一份备份重试。`,true);
-    } finally {
-      saving = false;
-      if (button.isConnected) {
-        button.disabled = false;
-        button.textContent = '合并导入';
-      }
-    }
-  };
 }
 function navigateStore(id){const s=storeById(id);if(!s || (!sharedMode && !canEdit(s)))return;try{openSmallModal('选择导航软件',`目的地：${s.name}。请核实实时营业情况与门店入口。`,`<p style="margin-top:15px">地址：${esc(s.address)}</p>${navigationChoicesMarkup(s,{esc,icon})}<div class="actions" style="margin-top:20px"><button class="btn secondary" data-action="close-modal">取消</button></div>`);}catch(error){notify(error.message,true);}}
 
@@ -709,7 +590,7 @@ document.addEventListener('click',event=>{
   const status=event.target.closest('[data-status]');if(status){state.status=status.dataset.status;state.pageNumber=1;renderContent();return;}
   const paginationButton=event.target.closest('[data-pagination]');if(paginationButton){state.pageNumber=Number(paginationButton.dataset.pagination);renderContent();return;}
   const view=event.target.closest('[data-view]');if(view){state.view=view.dataset.view;state.pageNumber=1;renderContent();return;}
-  const role=event.target.closest('[data-role]');if(role){if(sharedMode)return;state.role=role.dataset.role;if(role.dataset.id)state.repId=role.dataset.id;closeModal();navigate('overview');notify('已切换演示身份');return;}
+  const role=event.target.closest('[data-role]');if(role){state.role=role.dataset.role;if(role.dataset.id)state.repId=role.dataset.id;closeModal();navigate('overview');notify(sharedMode?'已切换登记身份':'已切换演示身份');return;}
   const remove=event.target.closest('[data-remove-photo]');if(remove&&activeModal?.type==='visit'){activeModal.photos.splice(Number(remove.dataset.removePhoto),1);renderPhotoPreviews();return;}
   const button=event.target.closest('[data-action]');if(!button)return;const {action,id}=button.dataset;
   if (sharedMode && (saving || pendingWrite)) { canLeaveEdit();return; }
@@ -720,10 +601,9 @@ document.addEventListener('click',event=>{
     'store-photos':()=>openPhotoManager(id),
     'remove-store-photo':()=>{if(!activeModal?.storePhotos||activeModal.processingPhotos)return;const group=button.dataset.group;if(!Object.hasOwn(PHOTO_GROUPS,group))return;activeModal.storePhotos[group]=activeModal.storePhotos[group].filter(p=>p.id!==button.dataset.photoId);refreshStorePhotoEditor();},
     'close-photo-viewer':closePhotoViewer,
-    'new-visit':()=>visitForm(), 'visit':()=>visitForm(id), 'visit-detail':()=>showVisit(id), 'role':sharedMode?workspaceAccount:roleDialog,
-    'refresh-workspace':()=>{closeModal();refreshWorkspace({interactive:true}).then(()=>{if(signedInUser)notify('已刷新共享数据');}).catch(()=>{});},
-    'workspace-logout':logoutWorkspace,
-    'import-local':()=>importLocalWorkspace(),
+    'new-visit':()=>visitForm(), 'visit':()=>visitForm(id), 'visit-detail':()=>showVisit(id), 'role':roleDialog,
+    'refresh-workspace':()=>{closeModal();refreshWorkspace({interactive:true}).then(()=>{notify('已刷新共享数据');}).catch(error=>notify(error.message,true));},
+    'reload-workspace':loadWorkspace,
     'export-local':exportLocalWorkspace,
     'export':exportCSV,'backup':backup, 'navigate':()=>navigateStore(id),
     'copy-share-url':async()=>{try{await navigator.clipboard.writeText(new URL('./',location.href).href);notify('展示链接已复制');}catch{notify('复制未成功，请从浏览器地址栏复制当前网站地址。',true);}},
@@ -741,7 +621,7 @@ document.addEventListener('click',event=>{
     'store-gps':()=>captureLocation(button,'store'), 'visit-gps':()=>captureLocation(button,'visit'),
     'clear-key':async()=>{if(await commit(next=>{next.settings.tencentKey='';next.settings.mapKeyConfigured=true;})){renderContent();notify('已清除 Key，恢复示意底图');}},
     'import':()=>{const input=document.createElement('input');input.type='file';input.accept='.json,application/json';input.onchange=()=>input.files[0]&&importBackup(input.files[0]);input.click();},
-    'delete-store':()=>{if(state.role!=='admin')return;const s=storeById(id);openSmallModal('删除这家门店？',`将删除“${s.name}”及其 ${db.visits.filter(v=>v.storeId===id).length} 条走访记录。请确认已备份。`,`<div class="actions" style="margin-top:23px"><button class="btn secondary" data-action="close-modal">取消</button><button class="btn danger" id="confirm-delete">删除门店及记录</button></div>`);$('#confirm-delete').onclick=async()=>{if(await commit(next=>{next.stores=next.stores.filter(s=>s.id!==id);next.visits=next.visits.filter(v=>v.storeId!==id);},$('#confirm-delete'))){closeModal();state.selected=null;state.pageNumber=1;render();notify('门店与关联记录已删除');}};},
+    'delete-store':()=>{if(sharedMode||state.role!=='admin')return;const s=storeById(id);openSmallModal('删除这家门店？',`将删除“${s.name}”及其 ${db.visits.filter(v=>v.storeId===id).length} 条走访记录。请确认已备份。`,`<div class="actions" style="margin-top:23px"><button class="btn secondary" data-action="close-modal">取消</button><button class="btn danger" id="confirm-delete">删除门店及记录</button></div>`);$('#confirm-delete').onclick=async()=>{if(await commit(next=>{next.stores=next.stores.filter(s=>s.id!==id);next.visits=next.visits.filter(v=>v.storeId!==id);},$('#confirm-delete'))){closeModal();state.selected=null;state.pageNumber=1;render();notify('门店与关联记录已删除');}};},
     'view-photo':()=>openPhotoViewer(button.dataset.photo,button.dataset.photoTitle||'现场照片')
   };handlers[action]?.();
 });
@@ -777,7 +657,6 @@ document.addEventListener('keydown',event=>{
   if(event.key==='Enter'&&event.target.id==='global-search'){event.preventDefault();const query=event.target.value.trim();navigate('outlets');state.query=query;renderContent();}
 });
 document.addEventListener('submit',async event=>{
-  if(event.target.id==='workspace-login'){event.preventDefault();await loginWorkspace(event.target);return;}
   if(event.target.id==='marker-form'){event.preventDefault();await saveMarker(event.target);}
   if(event.target.id==='store-photos-form'){event.preventDefault();await saveStorePhotos(event.target);}
   if(event.target.id==='store-form'){event.preventDefault();await saveStore(event.target);}
@@ -792,10 +671,10 @@ document.addEventListener('submit',async event=>{
     finally{if(button.isConnected)button.disabled=false;}
   }
 });
-window.addEventListener('hashchange',()=>{if(sharedMode && !signedInUser)return;if(!canLeaveEdit()){history.replaceState(null,'','#'+state.page+(state.town?'?town='+encodeURIComponent(state.town):''));return;}const next=parseRoute();if(next.page!==state.page||next.town!==state.town){closeModal();Object.assign(state,{page:next.page,town:next.town,status:'',query:'',grade:'',repFilter:'',pageNumber:1,selected:null});if(next.town)state.view='list';render();}});
+window.addEventListener('hashchange',()=>{if(!canLeaveEdit()){history.replaceState(null,'','#'+state.page+(state.town?'?town='+encodeURIComponent(state.town):''));return;}const next=parseRoute();if(next.page!==state.page||next.town!==state.town){closeModal();Object.assign(state,{page:next.page,town:next.town,status:'',query:'',grade:'',repFilter:'',pageNumber:1,selected:null});if(next.town)state.view='list';render();}});
 window.addEventListener('online',()=>{if(mainMap&&!mainMap.adapter&&!mainMap.loadingPromise&&db.settings.tencentKey)activateMap(mainMap);});
 if (sharedMode) {
-  loadWorkspaceSession();
+  loadWorkspace();
   setInterval(()=>refreshWorkspace(),25000);
   window.addEventListener('focus',()=>refreshWorkspace());
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshWorkspace();});
