@@ -586,3 +586,23 @@ label.btn:has(.photo-file-input:disabled) {opacity:.5;cursor:wait}
 @media(prefers-reduced-motion:reduce) {
   .district-card {transition:none}
 }
+.workspace-sign-in {
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  padding: 22px;
+}
+.workspace-sign-in-card {
+  width: min(100%, 420px);
+  padding: clamp(22px, 6vw, 38px);
+}
+.workspace-sign-in-card h1 { margin: 12px 0 8px; }
+.workspace-login-form {
+  display: grid;
+  gap: 14px;
+  margin-top: 22px;
+}
+.workspace-login-message:empty { display: none; }
+.workspace-login-message { margin: 0; }
+.workspace-local-export { width: 100%; margin-top: 16px; }
+img[data-shared-photo]:not([src]) { min-width: 48px; min-height: 48px; background: #f1ece4; }

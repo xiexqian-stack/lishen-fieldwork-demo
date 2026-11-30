@@ -69,7 +69,7 @@ function inspectDataUrl(src) {
 }
 
 /** Throws before backup restore or save if grouped photos exceed safe limits. */
-export function validateStorePhotos(store) {
+export function validateStorePhotos(store, {allowSharedReferences = false} = {}) {
   const photos = normalizeStorePhotos(store), ids = new Set();
   let chars = 0;
   for (const group of GROUP_KEYS) {
@@ -77,7 +77,9 @@ export function validateStorePhotos(store) {
     for (const photo of photos[group]) {
       if (typeof photo.id !== 'string' || !SAFE_ID.test(photo.id) || ids.has(photo.id)) fail('门店照片编号无效或重复，请重新选择照片。');
       if (typeof photo.createdAt !== 'string' || (photo.createdAt && !Number.isFinite(Date.parse(photo.createdAt)))) fail('门店照片日期格式不正确。');
-      chars += inspectDataUrl(photo.src).chars;
+      if (!allowSharedReferences || !/^\/api\/photos\/[a-f0-9]{64}$/.test(photo.src)) {
+        chars += inspectDataUrl(photo.src).chars;
+      }
       ids.add(photo.id);
     }
   }

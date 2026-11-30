@@ -9,9 +9,10 @@ export function mobileNav(page, icon) {
   return `<nav class="mobile-bottom-nav" aria-label="手机工作导航">${items.map(([target, symbol, label]) => `<button type="button" data-page="${target}" class="mobile-nav-item ${page === target ? 'active' : ''}" ${page === target ? 'aria-current="page"' : ''}>${icon(symbol)}<span>${label}</span></button>`).join('')}</nav>`;
 }
 
-function actions(store, { esc, icon }) {
+function actions(store, { esc, icon, canEdit }) {
   const id = esc(store.id), name = esc(store.name);
-  return `<div class="mobile-store-actions"><button type="button" class="mobile-action-tag" data-action="quick-tag" data-id="${id}" aria-label="修改${name}的标记">${icon('pin')}<span>改标记</span></button><button type="button" class="mobile-action-visit" data-action="visit" data-id="${id}" aria-label="登记${name}的走访">${icon('clipboard')}<span>登记走访</span></button><button type="button" class="mobile-action-photo" data-action="store-photos" data-id="${id}" aria-label="管理${name}的照片">${icon('camera')}<span>照片</span></button><button type="button" class="mobile-action-route" data-action="navigate" data-id="${id}" aria-label="导航到${name}">${icon('navigation')}<span>导航</span></button></div>`;
+  const editable = canEdit(store);
+  return `<div class="mobile-store-actions">${editable ? `<button type="button" class="mobile-action-tag" data-action="quick-tag" data-id="${id}" aria-label="修改${name}的标记">${icon('pin')}<span>改标记</span></button><button type="button" class="mobile-action-visit" data-action="visit" data-id="${id}" aria-label="登记${name}的走访">${icon('clipboard')}<span>登记走访</span></button>` : ''}<button type="button" class="mobile-action-photo" data-action="${editable?'store-photos':'detail'}" data-id="${id}" aria-label="${editable?'管理':'查看'}${name}的照片">${icon('camera')}<span>照片</span></button><button type="button" class="mobile-action-route" data-action="navigate" data-id="${id}" aria-label="导航到${name}">${icon('navigation')}<span>导航</span></button></div>`;
 }
 
 function provenance(store) {
@@ -19,11 +20,11 @@ function provenance(store) {
 }
 
 export function mobileStoreCards(stores, helpers) {
-  const { esc, icon, statusBadge, gradeBadge, formatDate, rep, lastVisitIsDemo } = helpers;
+  const { esc, icon, statusBadge, gradeBadge, formatDate, rep, lastVisitIsDemo, canEdit } = helpers;
   return `<div class="mobile-store-cards">${stores.map(store => {
     const id = esc(store.id);
     const owner = store.repId ? rep(store.repId)?.name : '未分配';
-    return `<article class="mobile-store-card"><div class="mobile-store-card-heading"><button type="button" class="mobile-store-title" data-action="detail" data-id="${id}" aria-label="查看${esc(store.name)}的档案"><span class="mobile-store-type-icon">${icon(/茶|咖啡/.test(store.type) ? 'coffee' : 'store')}</span><span><strong>${esc(store.name)}</strong><small>${esc(store.town || '乡镇待核实')} · ${esc(store.type || '茶饮门店')}</small></span></button><button type="button" class="mobile-edit-archive" data-action="edit-store" data-id="${id}" aria-label="编辑${esc(store.name)}的档案">档案${icon('chevron')}</button></div><div class="mobile-store-labels">${statusBadge(store.status)}${gradeBadge(store.grade)}${provenance(store)}</div><p class="mobile-store-address">${icon('pin')}<span>${esc(store.address || '详细地址待核实')}</span></p><div class="mobile-store-meta"><span>${icon('users')}${esc(owner || '未分配')}</span><span>${icon('clock')}${store.lastVisitAt ? (lastVisitIsDemo(store)?'演示走访 · ':'已走访 · ')+formatDate(store.lastVisitAt) : '尚未走访'}</span></div>${actions(store, helpers)}</article>`;
+    return `<article class="mobile-store-card"><div class="mobile-store-card-heading"><button type="button" class="mobile-store-title" data-action="detail" data-id="${id}" aria-label="查看${esc(store.name)}的档案"><span class="mobile-store-type-icon">${icon(/茶|咖啡/.test(store.type) ? 'coffee' : 'store')}</span><span><strong>${esc(store.name)}</strong><small>${esc(store.town || '乡镇待核实')} · ${esc(store.type || '茶饮门店')}</small></span></button><button type="button" class="mobile-edit-archive" data-action="${canEdit(store)?'edit-store':'detail'}" data-id="${id}" aria-label="${canEdit(store)?'编辑':'查看'}${esc(store.name)}的档案">档案${icon('chevron')}</button></div><div class="mobile-store-labels">${statusBadge(store.status)}${gradeBadge(store.grade)}${provenance(store)}</div><p class="mobile-store-address">${icon('pin')}<span>${esc(store.address || '详细地址待核实')}</span></p><div class="mobile-store-meta"><span>${icon('users')}${esc(owner || '未分配')}</span><span>${icon('clock')}${store.lastVisitAt ? (lastVisitIsDemo(store)?'演示走访 · ':'已走访 · ')+formatDate(store.lastVisitAt) : '尚未走访'}</span></div>${actions(store, helpers)}</article>`;
   }).join('')}</div>`;
 }
 
