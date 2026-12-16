@@ -1,18 +1,23 @@
 /** Phone presentation helpers. Existing delegated app actions perform mutations. */
-export function mobileNav(page, icon) {
+export function mobileNav(page, icon, { reviewBadge = 0, shared = false } = {}) {
   const items = [
     ['overview', 'grid', '首页'],
     ['outlets', 'pin', '门店'],
     ['visits', 'clipboard', '走访'],
+    ...(shared ? [['review', 'checkcircle', '审核中心']] : []),
     ['settings', 'settings', '设置'],
   ];
-  return `<nav class="mobile-bottom-nav" aria-label="手机工作导航">${items.map(([target, symbol, label]) => `<button type="button" data-page="${target}" class="mobile-nav-item ${page === target ? 'active' : ''}" ${page === target ? 'aria-current="page"' : ''}>${icon(symbol)}<span>${label}</span></button>`).join('')}</nav>`;
+  return `<nav class="mobile-bottom-nav" aria-label="手机工作导航">${items.map(([target, symbol, label]) => {
+    const badge = target === 'review' && reviewBadge > 0 ? `<span class="mobile-nav-badge" aria-label="${reviewBadge} 条待处理">${reviewBadge > 99 ? '99+' : reviewBadge}</span>` : '';
+    return `<button type="button" data-page="${target}" class="mobile-nav-item ${page === target ? 'active' : ''}" ${page === target ? 'aria-current="page"' : ''} aria-label="${label}">${icon(symbol)}${badge}<span>${label}</span></button>`;
+  }).join('')}</nav>`;
 }
 
-function actions(store, { esc, icon, canEdit }) {
+function actions(store, { esc, icon, canEdit, canDelete }) {
   const id = esc(store.id), name = esc(store.name);
   const editable = canEdit(store);
-  return `<div class="mobile-store-actions">${editable ? `<button type="button" class="mobile-action-tag" data-action="quick-tag" data-id="${id}" aria-label="修改${name}的标记">${icon('pin')}<span>改标记</span></button><button type="button" class="mobile-action-visit" data-action="visit" data-id="${id}" aria-label="登记${name}的走访">${icon('clipboard')}<span>登记走访</span></button>` : ''}<button type="button" class="mobile-action-photo" data-action="${editable?'store-photos':'detail'}" data-id="${id}" aria-label="${editable?'管理':'查看'}${name}的照片">${icon('camera')}<span>照片</span></button><button type="button" class="mobile-action-route" data-action="navigate" data-id="${id}" aria-label="导航到${name}">${icon('navigation')}<span>导航</span></button></div>`;
+  const deletable = typeof canDelete === 'function' ? canDelete(store) : false;
+  return `<div class="mobile-store-actions">${editable ? `<button type="button" class="mobile-action-tag" data-action="quick-tag" data-id="${id}" aria-label="修改${name}的标记">${icon('pin')}<span>改标记</span></button><button type="button" class="mobile-action-visit" data-action="visit" data-id="${id}" aria-label="登记${name}的走访">${icon('clipboard')}<span>登记走访</span></button>` : ''}<button type="button" class="mobile-action-photo" data-action="${editable?'store-photos':'detail'}" data-id="${id}" aria-label="${editable?'管理':'查看'}${name}的照片">${icon('camera')}<span>照片</span></button><button type="button" class="mobile-action-route" data-action="navigate" data-id="${id}" aria-label="导航到${name}">${icon('navigation')}<span>导航</span></button>${deletable ? `<button type="button" class="mobile-action-delete" data-action="delete-store" data-id="${id}" aria-label="删除门店${name}">${icon('trash')}<span>删除门店</span></button>` : ''}</div>`;
 }
 
 function provenance(store) {
